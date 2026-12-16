@@ -7,14 +7,19 @@
 #include <uct/api/uct.h>
 #include <uct/api/v2/uct_v2.h>
 #include <ucs/time/time.h>
+#include <common/test.h>
+#include <common/mem_buffer.h>
+#include <uct/test_md.h>
+
+extern "C" {
+#include <uct/ib/base/ib_device.h>
+}
 #include <uct/ib/base/ib_md.h>
 #ifdef HAVE_MLX5_DV
 #include <uct/ib/mlx5/ib_mlx5.h>
 #endif
 
-#include <common/test.h>
-#include <common/mem_buffer.h>
-#include <uct/test_md.h>
+#include <atomic>
 
 class test_ib_md : public test_md
 {
@@ -43,6 +48,10 @@ protected:
     void test_mkey_pack_mt(bool invalidate);
     void test_mkey_pack_mt_internal(unsigned access_mask, bool invalidate);
     void test_smkey_reg_atomic(void);
+
+    ucs_status_t create_loopback_ah(struct ibv_ah **ah_p);
+
+    std::atomic<struct ibv_ah*> m_first_ah{nullptr};
 
 private:
 #ifdef HAVE_MLX5_DV
@@ -441,6 +450,61 @@ UCS_TEST_P(test_ib_md, mt_fail, "IB_REG_MT_THRESH=128K", "IB_REG_MT_CHUNK=16K")
     if (start != nullptr) {
         munmap(start, lower_size);
         munmap(last, upper_size);
+    }
+}
+
+ucs_status_t test_ib_md::create_loopback_ah(struct ibv_ah **ah_p)
+{
+    uct_ib_md_t *ib_md   = ucs_derived_of(md(), uct_ib_md_t);
+    uct_ib_device_t *dev = &ib_md->dev;
+    uint8_t port_num     = dev->first_port;
+    struct ibv_ah_attr ah_attr;
+    union ibv_gid gid;
+    ucs_status_t status;
+
+    status = uct_ib_device_query_gid(dev, port_num, 0, &gid,
+                                     UCS_LOG_LEVEL_DIAG);
+    if (status != UCS_OK) {
+        return status;
+    }
+
+    /* The hash compares the whole attribute struct, padding included */
+    memset(&ah_attr, 0, sizeof(ah_attr));
+    ah_attr.is_global      = 1;
+    ah_attr.grh.dgid       = gid;
+    ah_attr.grh.hop_limit  = 1;
+    ah_attr.dlid           = uct_ib_device_port_attr(dev, port_num)->lid;
+    ah_attr.port_num       = port_num;
+    return uct_ib_device_create_ah_cached(dev, &ah_attr, ib_md->pd, "test",
+                                          ah_p);
+}
+
+UCS_TEST_P(test_ib_md, ah_cached_same_attr)
+{
+    struct ibv_ah *ah1, *ah2;
+
+    if (create_loopback_ah(&ah1) != UCS_OK) {
+        UCS_TEST_SKIP_R("cannot create a loopback AH");
+    }
+
+    ASSERT_UCS_OK(create_loopback_ah(&ah2));
+    EXPECT_EQ(ah1, ah2);
+}
+
+/* Creation runs outside the cache lock, so threads racing on one attribute
+ * may each create an AH; every one of them must still get the cached one. */
+UCS_MT_TEST_P(test_ib_md, ah_cached_mt_same_attr, 8)
+{
+    struct ibv_ah *ah, *first;
+
+    barrier();
+    if (create_loopback_ah(&ah) != UCS_OK) {
+        UCS_TEST_SKIP_R("cannot create a loopback AH");
+    }
+
+    first = nullptr;
+    if (!m_first_ah.compare_exchange_strong(first, ah)) {
+        EXPECT_EQ(first, ah);
     }
 }
 
