@@ -1474,40 +1474,49 @@ uct_ib_device_create_ah_cached(uct_ib_device_t *dev,
                                struct ibv_ah_attr *ah_attr, struct ibv_pd *pd,
                                const char *usage, struct ibv_ah **ah_p)
 {
-    ucs_status_t status = UCS_OK;
+    ucs_status_t status;
+    struct ibv_ah *ah;
     khiter_t iter;
     int ret;
 
     ucs_recursive_spin_lock(&dev->ah_lock);
-
-    /* looking for existing AH with same attributes */
     iter = kh_get(uct_ib_ah, &dev->ah_hash, *ah_attr);
-    if (iter == kh_end(&dev->ah_hash)) {
-        /* new AH */
-        status = uct_ib_device_create_ah(dev, ah_attr, pd, usage, ah_p);
-        if (status != UCS_OK) {
-            goto unlock;
-        }
-
-        /* store AH in hash */
-        iter = kh_put(uct_ib_ah, &dev->ah_hash, *ah_attr, &ret);
-
-        /* failed to store - rollback */
-        if (iter == kh_end(&dev->ah_hash)) {
-            ibv_destroy_ah(*ah_p);
-            status = UCS_ERR_NO_MEMORY;
-            goto unlock;
-        }
-
-        kh_value(&dev->ah_hash, iter) = *ah_p;
-    } else {
-        /* found existing AH */
+    if (iter != kh_end(&dev->ah_hash)) {
         *ah_p = kh_value(&dev->ah_hash, iter);
+        ucs_recursive_spin_unlock(&dev->ah_lock);
+        return UCS_OK;
+    }
+    ucs_recursive_spin_unlock(&dev->ah_lock);
+
+    /* RoCE address resolution inside ibv_create_ah can wait ~1 s in the
+     * kernel; holding the lock across it would stall every other thread that
+     * looks up an AH on this device, including a progress thread whose AH is
+     * already cached. */
+    status = uct_ib_device_create_ah(dev, ah_attr, pd, usage, &ah);
+    if (status != UCS_OK) {
+        return status;
     }
 
-unlock:
+    ucs_recursive_spin_lock(&dev->ah_lock);
+    iter = kh_put(uct_ib_ah, &dev->ah_hash, *ah_attr, &ret);
+    if (ret == UCS_KH_PUT_FAILED) {
+        ucs_recursive_spin_unlock(&dev->ah_lock);
+        ibv_destroy_ah(ah);
+        return UCS_ERR_NO_MEMORY;
+    }
+
+    if (ret == UCS_KH_PUT_KEY_PRESENT) {
+        /* Another thread created the same AH meanwhile: keep the cached one. */
+        *ah_p = kh_value(&dev->ah_hash, iter);
+        ucs_recursive_spin_unlock(&dev->ah_lock);
+        ibv_destroy_ah(ah);
+        return UCS_OK;
+    }
+
+    kh_value(&dev->ah_hash, iter) = ah;
+    *ah_p                         = ah;
     ucs_recursive_spin_unlock(&dev->ah_lock);
-    return status;
+    return UCS_OK;
 }
 
 int uct_ib_get_cqe_size(int cqe_size_min)
